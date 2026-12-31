@@ -126,28 +126,42 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Keep screen awake while viewing lyrics
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        enableFullScreen()
+        try {
+            // Keep screen awake while viewing lyrics
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        manualOffsetMs = prefs.getLong("sync_offset_ms", 0L)
+            manualOffsetMs = prefs.getLong("sync_offset_ms", 0L)
 
-        buildUserInterface()
+            buildUserInterface()
 
-        // Restore last saved speaker if available, then scan network
-        val savedIp = prefs.getString("speaker_ip", null)
-        val savedName = prefs.getString("speaker_name", "Sonos")
-        if (!savedIp.isNullOrBlank()) {
-            selectedSpeaker = SonosSpeaker(name = savedName ?: "Sonos", ip = savedIp)
-            artistRoomView.text = "Connecting to $savedName..."
+            // Enable full-screen safely AFTER the screen has been attached
+            window.decorView.post { enableFullScreen() }
+
+            // Restore last saved speaker if available, then scan network
+            val savedIp = prefs.getString("speaker_ip", null)
+            val savedName = prefs.getString("speaker_name", "Sonos")
+            if (!savedIp.isNullOrBlank()) {
+                selectedSpeaker = SonosSpeaker(name = savedName ?: "Sonos", ip = savedIp)
+                artistRoomView.text = "Connecting to $savedName..."
+            }
+
+            discoverSonosSpeakers(showPickerAfter = false)
+        } catch (t: Throwable) {
+            // Safety net: display any unexpected error on screen instead of closing
+            val errView = TextView(this).apply {
+                text = "Startup error:\n\n${t.javaClass.simpleName}: ${t.message}"
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#1A0B0B"))
+                setPadding(40, 80, 40, 40)
+            }
+            setContentView(errView)
         }
-
-        discoverSonosSpeakers(showPickerAfter = false)
     }
 
     override fun onResume() {
         super.onResume()
-        enableFullScreen()
+        window.decorView.post { enableFullScreen() }
         uiHandler.removeCallbacks(sonosPollRunnable)
         uiHandler.removeCallbacks(lyricTickRunnable)
         uiHandler.post(sonosPollRunnable)
@@ -168,29 +182,33 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) enableFullScreen()
+        if (hasFocus) window.decorView.post { enableFullScreen() }
     }
 
     /**
      * Enables true full-screen immersive mode (hides Android status & navigation bars).
      */
     private fun enableFullScreen() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.let { controller ->
-                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.let { controller ->
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
             }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            )
+        } catch (_: Throwable) {
+            // Ignore full-screen errors on devices with custom system bars
         }
     }
 
