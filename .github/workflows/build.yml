@@ -1,5 +1,4 @@
 ​name: Build Sonos Lyrics APK
-​Automatically run whenever you update code, or let you tap "Run workflow" manually
 ​on:
 push:
 branches: [ main, master ]
