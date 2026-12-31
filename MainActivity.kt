@@ -113,7 +113,9 @@ class MainActivity : Activity() {
     private enum class WordState { UNPLAYED, ACTIVE, SUNG }
 
     private class LineViewHolder(
+        val root: LinearLayout,
         val container: WordWrapLayout,
+        val translationView: TextView,
         val wordViews: List<TextView>,
         val wordStates: MutableList<WordState>
     )
@@ -123,6 +125,7 @@ class MainActivity : Activity() {
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private val lyricsExecutor = Executors.newSingleThreadExecutor()
     private val artExecutor = Executors.newSingleThreadExecutor()
+    private val translateExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
     // --- App State ---
@@ -143,6 +146,7 @@ class MainActivity : Activity() {
     private var syncedAtRealtimeMs: Long = 0L
     private var currentTrackDurationMs: Long = 0L
     private var manualOffsetMs: Long = 0L
+    private var autoTranslateEnabled: Boolean = true
     private var controlsVisible: Boolean = false
     private var idlePollCount: Int = 0
 
@@ -172,6 +176,7 @@ class MainActivity : Activity() {
     private lateinit var lyricsContainer: LinearLayout
     private lateinit var controlsOverlay: LinearLayout
     private lateinit var offsetLabel: TextView
+    private lateinit var translateBtn: TextView
 
     private val prefs by lazy { getSharedPreferences("sonos_lyrics_prefs", Context.MODE_PRIVATE) }
 
@@ -206,6 +211,7 @@ class MainActivity : Activity() {
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             manualOffsetMs = prefs.getLong("sync_offset_ms", 0L)
+            autoTranslateEnabled = prefs.getBoolean("auto_translate", true)
             isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
             buildUserInterface()
@@ -257,6 +263,7 @@ class MainActivity : Activity() {
         networkExecutor.shutdownNow()
         lyricsExecutor.shutdownNow()
         artExecutor.shutdownNow()
+        translateExecutor.shutdownNow()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -408,17 +415,27 @@ class MainActivity : Activity() {
             text = "Searching your Wi-Fi for Sonos..."
             textSize = if (isLandscape) 14f else 14f
             setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
+            gravity = if (isLandscape) Gravity.CENTER_HORIZONTAL else Gravity.START
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, 3.dp(), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(0, 4.dp(), 0, 0)
         }
 
         roomBadgeView = TextView(this).apply {
             text = ""
             textSize = 11f
             alpha = 0.65f
+            gravity = if (isLandscape) Gravity.CENTER_HORIZONTAL else Gravity.START
             maxLines = 1
-            setPadding(0, 4.dp(), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(0, 3.dp(), 0, 0)
         }
 
         metaColumn.addView(titleRow)
@@ -525,12 +542,17 @@ class MainActivity : Activity() {
             resetAutoHideTimer()
             adjustOffset(500L)
         }
+        translateBtn = makePillButton(if (autoTranslateEnabled) "Trans: ON" else "Trans: OFF") {
+            resetAutoHideTimer()
+            toggleAutoTranslate()
+        }
 
         controlsOverlay.addView(roomsBtn)
         controlsOverlay.addView(ipBtn)
         controlsOverlay.addView(minusBtn)
         controlsOverlay.addView(offsetLabel)
         controlsOverlay.addView(plusBtn)
+        controlsOverlay.addView(translateBtn)
 
         rootLayout.addView(controlsOverlay)
         setContentView(rootLayout)
@@ -599,6 +621,19 @@ class MainActivity : Activity() {
         return if (ms >= 0) String.format("+%.1fs", sec) else String.format("%.1fs", sec)
     }
 
+    private fun toggleAutoTranslate() {
+        autoTranslateEnabled = !autoTranslateEnabled
+        prefs.edit().putBoolean("auto_translate", autoTranslateEnabled).apply()
+        translateBtn.text = if (autoTranslateEnabled) "Trans: ON" else "Trans: OFF"
+        if (!autoTranslateEnabled) {
+            for (holder in lineHolders) {
+                holder.translationView.visibility = View.GONE
+            }
+        } else if (lyricLines.isNotEmpty() && currentTrackKey.isNotBlank()) {
+            fetchTranslationsForCurrentLyrics(currentTrackKey)
+        }
+    }
+
     // --- Adaptive Ambient Theme ---
 
     private fun applyTheme(newTheme: AmbientTheme) {
@@ -631,6 +666,13 @@ class MainActivity : Activity() {
                     tv.setTextColor(lineColor)
                 }
             }
+            val transColor = when {
+                !isSyncedLyrics -> theme.subText
+                i == activeLineIndex -> theme.subText
+                i < activeLineIndex -> theme.pastText
+                else -> theme.inactiveText
+            }
+            holder.translationView.setTextColor(transColor)
         }
     }
 
@@ -1319,6 +1361,9 @@ class MainActivity : Activity() {
                             isSyncedLyrics = true
                             lyricLines = parseLrcWithWords(synced)
                             renderLyricsViews()
+                            if (autoTranslateEnabled) {
+                                fetchTranslationsForCurrentLyrics(expectedTrackKey)
+                            }
                         }
                         plain.isNotBlank() && plain != "null" -> {
                             isSyncedLyrics = false
@@ -1327,6 +1372,9 @@ class MainActivity : Activity() {
                                 LyricLine(0L, t, t.split(Regex("\\s+")).map { LyricWord(it, 0L, 0L, false) })
                             }
                             renderLyricsViews()
+                            if (autoTranslateEnabled) {
+                                fetchTranslationsForCurrentLyrics(expectedTrackKey)
+                            }
                         }
                         instrumental -> {
                             statusMessageView.visibility = View.VISIBLE
@@ -1480,6 +1528,104 @@ class MainActivity : Activity() {
         return min * 60_000L + sec * 1_000L + millis
     }
 
+    // --- Automatic English Lyrics Translation ---
+
+    private fun fetchTranslationsForCurrentLyrics(expectedTrackKey: String) {
+        val snapshot = lyricLines.map { it.text }
+        if (snapshot.isEmpty()) return
+
+        translateExecutor.execute {
+            try {
+                // Sample up to 6 lines first to detect if the song is already in English
+                val sampleText = snapshot.filter { it.length >= 6 }.take(6).joinToString("\n")
+                if (sampleText.isBlank()) return@execute
+
+                val detectResult = translateBatchToEnglish(listOf(sampleText)) ?: return@execute
+                val detectedLang = detectResult.first
+                if (detectedLang.equals("en", ignoreCase = true) || detectedLang.startsWith("en-")) {
+                    return@execute
+                }
+
+                // Translate in clean batches so line-by-line order stays aligned
+                val batchSize = 14
+                var startIdx = 0
+                while (startIdx < snapshot.size) {
+                    if (currentTrackKey != expectedTrackKey || !autoTranslateEnabled) return@execute
+                    val endIdx = min(startIdx + batchSize, snapshot.size)
+                    val batch = snapshot.subList(startIdx, endIdx)
+                    val batchResp = translateBatchToEnglish(batch)
+
+                    if (batchResp != null) {
+                        val translatedLines = batchResp.second
+                        val offset = startIdx
+                        uiHandler.post {
+                            if (currentTrackKey != expectedTrackKey || !autoTranslateEnabled) return@post
+                            for (i in translatedLines.indices) {
+                                val lineIndex = offset + i
+                                if (lineIndex !in lineHolders.indices) continue
+                                val orig = snapshot[lineIndex].trim()
+                                val trans = translatedLines[i].trim()
+                                if (trans.isNotBlank() && !isEffectivelySame(orig, trans)) {
+                                    val tv = lineHolders[lineIndex].translationView
+                                    tv.text = trans
+                                    if (tv.visibility != View.VISIBLE) {
+                                        tv.alpha = 0f
+                                        tv.visibility = View.VISIBLE
+                                        tv.animate().alpha(1f).setDuration(300L).start()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    startIdx = endIdx
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun translateBatchToEnglish(lines: List<String>): Pair<String, List<String>>? {
+        return try {
+            val joined = lines.joinToString("\n")
+            val body = "q=" + URLEncoder.encode(joined, "UTF-8")
+            val conn = (URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t")
+                .openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 5000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            conn.disconnect()
+
+            val rootArr = JSONArray(raw)
+            val detectedLang = rootArr.optString(2, "")
+            val segments = rootArr.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segments.length()) {
+                val seg = segments.optJSONArray(i) ?: continue
+                sb.append(seg.optString(0, ""))
+            }
+            val splitLines = sb.toString().split("\n")
+            detectedLang to splitLines
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isEffectivelySame(a: String, b: String): Boolean {
+        val normA = a.lowercase().replace(Regex("[^a-z0-9]"), "")
+        val normB = b.lowercase().replace(Regex("[^a-z0-9]"), "")
+        return normA == normB
+    }
+
     // --- Rendering Word-by-Word Lyrics ---
 
     private fun renderLyricsViews() {
@@ -1497,14 +1643,27 @@ class MainActivity : Activity() {
         statusMessageView.visibility = View.GONE
 
         val fontSize = if (isLandscape) 34f else 28f
+        val transFontSize = if (isLandscape) 17f else 15f
         val wordGap = (if (isLandscape) 10 else 8) * dp
         val lineGap = (if (isLandscape) 8 else 6) * dp
 
         for (line in lyricLines) {
-            val wrapLayout = WordWrapLayout(this, wordGap.toInt(), lineGap.toInt()).apply {
+            val lineWrapper = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.START
                 clipChildren = false
                 clipToPadding = false
                 setPadding((4 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt(), (18 * dp).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                setOnClickListener { toggleControlsVisibility() }
+            }
+
+            val wrapLayout = WordWrapLayout(this, wordGap.toInt(), lineGap.toInt()).apply {
+                clipChildren = false
+                clipToPadding = false
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1529,8 +1688,25 @@ class MainActivity : Activity() {
                 wrapLayout.addView(tv)
             }
 
-            lineHolders.add(LineViewHolder(wrapLayout, wordViews, wordStates))
-            lyricsContainer.addView(wrapLayout)
+            val translationView = TextView(this).apply {
+                text = ""
+                textSize = transFontSize
+                setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+                setTextColor(if (isSyncedLyrics) theme.inactiveText else theme.subText)
+                visibility = View.GONE
+                setPadding(0, (6 * dp).toInt(), 0, 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                setOnClickListener { toggleControlsVisibility() }
+            }
+
+            lineWrapper.addView(wrapLayout)
+            lineWrapper.addView(translationView)
+
+            lineHolders.add(LineViewHolder(lineWrapper, wrapLayout, translationView, wordViews, wordStates))
+            lyricsContainer.addView(lineWrapper)
         }
 
         lyricsScrollView.scrollTo(0, 0)
@@ -1587,12 +1763,13 @@ class MainActivity : Activity() {
                 if (i != activeLineIndex) {
                     val targetColor = if (i < activeLineIndex) theme.pastText else theme.inactiveText
                     val targetScale = if (i < activeLineIndex) 0.96f else 0.98f
-                    holder.container.animate()
+                    holder.root.animate()
                         .scaleX(targetScale)
                         .scaleY(targetScale)
                         .setDuration(320L)
                         .setInterpolator(DecelerateInterpolator())
                         .start()
+                    holder.translationView.setTextColor(targetColor)
 
                     for (w in holder.wordViews.indices) {
                         val tv = holder.wordViews[w]
@@ -1604,18 +1781,19 @@ class MainActivity : Activity() {
                         }
                     }
                 } else {
-                    holder.container.animate()
+                    holder.root.animate()
                         .scaleX(1f)
                         .scaleY(1f)
                         .setDuration(300L)
                         .setInterpolator(DecelerateInterpolator())
                         .start()
+                    holder.translationView.setTextColor(theme.subText)
                 }
             }
 
             // Smoothly scroll so the active line sits gracefully in the upper-middle sweet spot
             if (activeLineIndex in lineHolders.indices) {
-                val activeView = lineHolders[activeLineIndex].container
+                val activeView = lineHolders[activeLineIndex].root
                 activeView.post {
                     val anchorRatio = if (isLandscape) 0.36f else 0.30f
                     val targetY = activeView.top - (lyricsScrollView.height * anchorRatio).toInt()
