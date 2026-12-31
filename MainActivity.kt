@@ -3,7 +3,13 @@ package com.sonoslyrics.app
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.wifi.WifiManager
@@ -16,11 +22,16 @@ import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -37,21 +48,27 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.regex.Pattern
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 
 /**
- * Sonos Lyrics — Full-Screen Synchronized Lyrics for Sonos Speakers.
+ * Sonos Lyrics — Ambient Full-Screen Synchronized Lyrics for Sonos.
  *
  * Features:
- * 1. Auto-discovers Sonos speakers on local Wi-Fi (SSDP + ZoneGroupTopology).
- * 2. Automatically follows group coordinators if speakers are grouped together.
- * 3. Manual speaker IP entry as a reliable fallback.
- * 4. Fetches timestamped lyrics from LRCLIB (free, no API key required).
- * 5. Smooth 100ms local clock interpolation for beat-accurate auto-scrolling.
- * 6. Full-screen immersive display with keep-screen-on and sync offset controls.
+ * - Adaptive ambient gradient & ink colors extracted live from the current album artwork.
+ * - Landscape side-by-side layout (Apple TV style) & Portrait stacked layout.
+ * - Word-by-word lyric highlighting (uses Enhanced LRC timestamps when present,
+ *   or smart syllable-weighted pacing for standard synced lyrics).
+ * - Soft bounce & luminous glow on active and emphasized/held words.
+ * - Animated mini equalizer bars next to the track title.
+ * - Tap anywhere to fade the Rooms / IP / Sync Offset controls in or out.
  */
 class MainActivity : Activity() {
 
-    // Data models
+    // --- Data Models ---
+
     data class SonosSpeaker(
         val name: String,
         val ip: String,
@@ -63,52 +80,101 @@ class MainActivity : Activity() {
         val title: String,
         val artist: String,
         val album: String,
+        val albumArtUri: String,
         val durationSec: Int,
         val positionMs: Long,
         val isPlaying: Boolean
     )
 
-    data class LyricLine(
-        val timeMs: Long,
-        val text: String
+    data class LyricWord(
+        val text: String,
+        val startMs: Long,
+        val endMs: Long,
+        val isEmphasized: Boolean
     )
 
-    // Background threads & UI handler
+    data class LyricLine(
+        val timeMs: Long,
+        val text: String,
+        val words: List<LyricWord>
+    )
+
+    data class AmbientTheme(
+        val bgTop: Int,
+        val bgBottom: Int,
+        val activeText: Int,
+        val inactiveText: Int,
+        val pastText: Int,
+        val subText: Int,
+        val glowColor: Int,
+        val isLight: Boolean
+    )
+
+    private enum class WordState { UNPLAYED, ACTIVE, SUNG }
+
+    private class LineViewHolder(
+        val container: WordWrapLayout,
+        val wordViews: List<TextView>,
+        val wordStates: MutableList<WordState>
+    )
+
+    // --- Background Executors & UI Handler ---
+
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private val lyricsExecutor = Executors.newSingleThreadExecutor()
+    private val artExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
-    // App state
+    // --- App State ---
+
     private val speakers = mutableListOf<SonosSpeaker>()
     private var selectedSpeaker: SonosSpeaker? = null
     private var currentTrackKey: String = ""
+    private var currentArtKey: String = ""
     private var lyricLines: List<LyricLine> = emptyList()
-    private var lyricViews: MutableList<TextView> = mutableListOf()
+    private val lineHolders = mutableListOf<LineViewHolder>()
     private var isSyncedLyrics: Boolean = false
     private var activeLineIndex: Int = -1
+    private var isLandscape: Boolean = false
 
-    // Local playback clock for smooth scrolling between 2-second Sonos polls
+    // Playback timing
     private var isCurrentlyPlaying: Boolean = false
     private var syncedPositionMs: Long = 0L
     private var syncedAtRealtimeMs: Long = 0L
     private var manualOffsetMs: Long = 0L
-    private var controlsVisible: Boolean = true
+    private var controlsVisible: Boolean = false
 
-    // UI elements
+    // Current adaptive color theme (defaults to a soft dark slate before artwork loads)
+    private var theme = AmbientTheme(
+        bgTop = Color.parseColor("#181C26"),
+        bgBottom = Color.parseColor("#0B0D12"),
+        activeText = Color.parseColor("#F8FAFC"),
+        inactiveText = Color.parseColor("#59F8FAFC"),
+        pastText = Color.parseColor("#30F8FAFC"),
+        subText = Color.parseColor("#A6F8FAFC"),
+        glowColor = Color.parseColor("#99FFFFFF"),
+        isLight = false
+    )
+
+    // --- UI Elements ---
+
     private lateinit var rootLayout: FrameLayout
-    private lateinit var topBar: LinearLayout
+    private lateinit var albumArtView: ImageView
+    private lateinit var albumArtCard: FrameLayout
+    private lateinit var equalizerView: EqualizerView
     private lateinit var songTitleView: TextView
-    private lateinit var artistRoomView: TextView
+    private lateinit var artistView: TextView
+    private lateinit var roomBadgeView: TextView
     private lateinit var statusMessageView: TextView
     private lateinit var lyricsScrollView: ScrollView
     private lateinit var lyricsContainer: LinearLayout
-    private lateinit var controlsBar: LinearLayout
+    private lateinit var controlsOverlay: LinearLayout
     private lateinit var offsetLabel: TextView
 
-    // Preferences
     private val prefs by lazy { getSharedPreferences("sonos_lyrics_prefs", Context.MODE_PRIVATE) }
 
-    // Periodic runnables
+    // --- Periodic Runnables ---
+
     private val sonosPollRunnable = object : Runnable {
         override fun run() {
             pollSelectedSpeaker()
@@ -116,38 +182,46 @@ class MainActivity : Activity() {
         }
     }
 
+    // 50ms tick (20Hz) for crisp word-by-word transitions
     private val lyricTickRunnable = object : Runnable {
         override fun run() {
-            updateHighlightedLyric()
-            uiHandler.postDelayed(this, 100L)
+            updateHighlightedLyrics()
+            uiHandler.postDelayed(this, 50L)
         }
     }
+
+    private val autoHideControlsRunnable = Runnable {
+        if (controlsVisible && selectedSpeaker != null) {
+            setControlsVisible(false)
+        }
+    }
+
+    // --- Lifecycle ---
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         try {
-            // Keep screen awake while viewing lyrics
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
             manualOffsetMs = prefs.getLong("sync_offset_ms", 0L)
+            isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
             buildUserInterface()
-
-            // Enable full-screen safely AFTER the screen has been attached
+            applyTheme(theme)
             window.decorView.post { enableFullScreen() }
 
-            // Restore last saved speaker if available, then scan network
             val savedIp = prefs.getString("speaker_ip", null)
             val savedName = prefs.getString("speaker_name", "Sonos")
             if (!savedIp.isNullOrBlank()) {
                 selectedSpeaker = SonosSpeaker(name = savedName ?: "Sonos", ip = savedIp)
-                artistRoomView.text = "Connecting to $savedName..."
+                artistView.text = "Connecting to $savedName..."
+                setControlsVisible(false)
+            } else {
+                setControlsVisible(true)
             }
 
             discoverSonosSpeakers(showPickerAfter = false)
         } catch (t: Throwable) {
-            // Safety net: display any unexpected error on screen instead of closing
             val errView = TextView(this).apply {
                 text = "Startup error:\n\n${t.javaClass.simpleName}: ${t.message}"
                 textSize = 16f
@@ -172,12 +246,15 @@ class MainActivity : Activity() {
         super.onPause()
         uiHandler.removeCallbacks(sonosPollRunnable)
         uiHandler.removeCallbacks(lyricTickRunnable)
+        uiHandler.removeCallbacks(autoHideControlsRunnable)
+        equalizerView.setPlaying(false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         networkExecutor.shutdownNow()
         lyricsExecutor.shutdownNow()
+        artExecutor.shutdownNow()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -185,9 +262,6 @@ class MainActivity : Activity() {
         if (hasFocus) window.decorView.post { enableFullScreen() }
     }
 
-    /**
-     * Enables true full-screen immersive mode (hides Android status & navigation bars).
-     */
     private fun enableFullScreen() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -208,139 +282,191 @@ class MainActivity : Activity() {
                 )
             }
         } catch (_: Throwable) {
-            // Ignore full-screen errors on devices with custom system bars
         }
     }
 
-    /**
-     * Builds the dark, full-screen typography-focused UI programmatically.
-     */
+    // --- UI Construction ---
+
     private fun buildUserInterface() {
         val dp = resources.displayMetrics.density
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
         fun Int.dp(): Int = (this * dp).toInt()
 
         rootLayout = FrameLayout(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#0B0F1A"), Color.parseColor("#05060A"))
-            )
+            clipChildren = false
+            clipToPadding = false
         }
 
-        // Main vertical container
-        val mainColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val mainContainer = LinearLayout(this).apply {
+            orientation = if (isLandscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
 
-        // Subtle Header (Song Title + Artist / Room)
-        topBar = LinearLayout(this).apply {
+        // 1. Album Art + Track Info Panel
+        val artPanel = LinearLayout(this).apply {
+            orientation = if (isLandscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (isLandscape) Gravity.CENTER else Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            if (isLandscape) {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.40f)
+                setPadding(36.dp(), 24.dp(), 20.dp(), 24.dp())
+            } else {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(24.dp(), 40.dp(), 24.dp(), 16.dp())
+            }
+            setOnClickListener { toggleControlsVisibility() }
+        }
+
+        val artSize = if (isLandscape) {
+            min((screenH * 0.56f).toInt(), (screenW * 0.30f).toInt())
+        } else {
+            72.dp()
+        }
+
+        // Floating rounded artwork card with soft shadow (matches Apple TV screenshot)
+        albumArtCard = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(artSize, artSize).apply {
+                if (isLandscape) {
+                    bottomMargin = 16.dp()
+                } else {
+                    rightMargin = 16.dp()
+                }
+            }
+            elevation = if (isLandscape) 18 * dp else 10 * dp
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, (if (isLandscape) 10 else 12) * dp)
+                }
+            }
+            clipToOutline = true
+            setBackgroundColor(Color.parseColor("#22FFFFFF"))
+        }
+
+        albumArtView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        albumArtCard.addView(albumArtView)
+        artPanel.addView(albumArtCard)
+
+        // Track title (with animated equalizer) + Artist + subtle Room label
+        val metaColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24.dp(), 28.dp(), 24.dp(), 14.dp())
-            setBackgroundColor(Color.parseColor("#66000000"))
+            gravity = if (isLandscape) Gravity.CENTER_HORIZONTAL else Gravity.START
+            layoutParams = if (isLandscape) {
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            } else {
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        }
+
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        equalizerView = EqualizerView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(16.dp(), 14.dp()).apply {
+                rightMargin = 7.dp()
+            }
         }
 
         songTitleView = TextView(this).apply {
             text = "Sonos Lyrics"
-            textSize = 20f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
+            textSize = if (isLandscape) 16f else 18f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        artistRoomView = TextView(this).apply {
-            text = "Searching your Wi-Fi for Sonos speakers..."
-            textSize = 14f
-            setTextColor(Color.parseColor("#A0AEC0"))
+        titleRow.addView(equalizerView)
+        titleRow.addView(songTitleView)
+
+        artistView = TextView(this).apply {
+            text = "Searching your Wi-Fi for Sonos..."
+            textSize = if (isLandscape) 14f else 14f
+            setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, 3.dp(), 0, 0)
+        }
+
+        roomBadgeView = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            alpha = 0.65f
+            maxLines = 1
             setPadding(0, 4.dp(), 0, 0)
         }
 
-        topBar.addView(songTitleView)
-        topBar.addView(artistRoomView)
+        metaColumn.addView(titleRow)
+        metaColumn.addView(artistView)
+        metaColumn.addView(roomBadgeView)
+        artPanel.addView(metaColumn)
 
-        // Tap-to-toggle Controls Bar (Speaker picker, Manual IP, Sync Offset)
-        controlsBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(12.dp(), 10.dp(), 12.dp(), 6.dp())
-        }
-
-        val speakersBtn = makePillButton("Rooms") {
-            discoverSonosSpeakers(showPickerAfter = true)
-        }
-
-        val ipBtn = makePillButton("Enter IP") {
-            showManualIpDialog()
-        }
-
-        val minusBtn = makePillButton("-0.5s") {
-            adjustOffset(-500L)
-        }
-
-        offsetLabel = TextView(this).apply {
-            text = formatOffset(manualOffsetMs)
-            textSize = 12f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(8.dp(), 0, 8.dp(), 0)
-        }
-
-        val plusBtn = makePillButton("+0.5s") {
-            adjustOffset(500L)
-        }
-
-        controlsBar.addView(speakersBtn)
-        controlsBar.addView(ipBtn)
-        controlsBar.addView(minusBtn)
-        controlsBar.addView(offsetLabel)
-        controlsBar.addView(plusBtn)
-        topBar.addView(controlsBar)
-
-        mainColumn.addView(topBar)
-
-        // Center Lyrics Area
-        val centerFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+        // 2. Lyrics Area (Right column in landscape, main body in portrait)
+        val lyricsFrame = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = if (isLandscape) {
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.60f)
+            } else {
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
         }
 
         lyricsScrollView = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            clipChildren = false
+            clipToPadding = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
 
-        val screenHeight = resources.displayMetrics.heightPixels
-        val verticalPad = (screenHeight * 0.38f).toInt()
+        val topPad = (screenH * (if (isLandscape) 0.34f else 0.24f)).toInt()
+        val bottomPad = (screenH * 0.48f).toInt()
+        val sidePadLeft = if (isLandscape) 24.dp() else 26.dp()
+        val sidePadRight = if (isLandscape) 44.dp() else 26.dp()
 
         lyricsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(28.dp(), verticalPad, 28.dp(), verticalPad)
+            gravity = Gravity.START
+            clipChildren = false
+            clipToPadding = false
+            setPadding(sidePadLeft, topPad, sidePadRight, bottomPad)
             setOnClickListener { toggleControlsVisibility() }
         }
-
         lyricsScrollView.addView(lyricsContainer)
 
-        // Status / Fallback Message (when searching, paused, or no lyrics found)
         statusMessageView = TextView(this).apply {
-            text = "Looking for Sonos on your Wi-Fi...\n\nMake sure your phone is on the same Wi-Fi as your Sonos speakers."
-            textSize = 18f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.CENTER
-            setPadding(36.dp(), 36.dp(), 36.dp(), 36.dp())
+            text = "Looking for Sonos on your Wi-Fi...\n\nTap anywhere for Rooms or IP setup."
+            textSize = if (isLandscape) 24f else 20f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(sidePadLeft, 32.dp(), sidePadRight, 32.dp())
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -348,11 +474,63 @@ class MainActivity : Activity() {
             setOnClickListener { toggleControlsVisibility() }
         }
 
-        centerFrame.addView(lyricsScrollView)
-        centerFrame.addView(statusMessageView)
-        mainColumn.addView(centerFrame)
-        rootLayout.addView(mainColumn)
+        lyricsFrame.addView(lyricsScrollView)
+        lyricsFrame.addView(statusMessageView)
 
+        mainContainer.addView(artPanel)
+        mainContainer.addView(lyricsFrame)
+        rootLayout.addView(mainContainer)
+
+        // 3. Floating Tap-to-Show Controls Pill Bar (stays out of sight when enjoying lyrics)
+        controlsOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC141820"))
+                cornerRadius = 28 * dp
+                setStroke(1.dp(), Color.parseColor("#33FFFFFF"))
+            }
+            elevation = 12 * dp
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = 24.dp()
+            }
+        }
+
+        val roomsBtn = makePillButton("Rooms") {
+            resetAutoHideTimer()
+            discoverSonosSpeakers(showPickerAfter = true)
+        }
+        val ipBtn = makePillButton("IP") {
+            resetAutoHideTimer()
+            showManualIpDialog()
+        }
+        val minusBtn = makePillButton("-0.5s") {
+            resetAutoHideTimer()
+            adjustOffset(-500L)
+        }
+        offsetLabel = TextView(this).apply {
+            text = formatOffset(manualOffsetMs)
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(8.dp(), 0, 8.dp(), 0)
+        }
+        val plusBtn = makePillButton("+0.5s") {
+            resetAutoHideTimer()
+            adjustOffset(500L)
+        }
+
+        controlsOverlay.addView(roomsBtn)
+        controlsOverlay.addView(ipBtn)
+        controlsOverlay.addView(minusBtn)
+        controlsOverlay.addView(offsetLabel)
+        controlsOverlay.addView(plusBtn)
+
+        rootLayout.addView(controlsOverlay)
         setContentView(rootLayout)
     }
 
@@ -365,31 +543,53 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#243044"))
-                cornerRadius = 20 * dp
-                setStroke((1 * dp).toInt(), Color.parseColor("#3B4D6B"))
+                setColor(Color.parseColor("#2AFFFFFF"))
+                cornerRadius = 18 * dp
             }
-            val lp = LinearLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            lp.setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
-            layoutParams = lp
+            ).apply {
+                setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+            }
             setOnClickListener { onClick() }
         }
     }
 
     private fun toggleControlsVisibility() {
-        controlsVisible = !controlsVisible
-        controlsBar.visibility = if (controlsVisible) View.VISIBLE else View.GONE
+        setControlsVisible(!controlsVisible)
         enableFullScreen()
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        controlsVisible = visible
+        uiHandler.removeCallbacks(autoHideControlsRunnable)
+        if (visible) {
+            controlsOverlay.visibility = View.VISIBLE
+            controlsOverlay.animate().alpha(1f).translationY(0f).setDuration(220L).start()
+            resetAutoHideTimer()
+        } else {
+            controlsOverlay.animate()
+                .alpha(0f)
+                .translationY(20f)
+                .setDuration(220L)
+                .withEndAction {
+                    if (!controlsVisible) controlsOverlay.visibility = View.GONE
+                }
+                .start()
+        }
+    }
+
+    private fun resetAutoHideTimer() {
+        uiHandler.removeCallbacks(autoHideControlsRunnable)
+        uiHandler.postDelayed(autoHideControlsRunnable, 4500L)
     }
 
     private fun adjustOffset(deltaMs: Long) {
         manualOffsetMs += deltaMs
         prefs.edit().putLong("sync_offset_ms", manualOffsetMs).apply()
         offsetLabel.text = formatOffset(manualOffsetMs)
-        updateHighlightedLyric()
+        updateHighlightedLyrics(forceRefresh = true)
     }
 
     private fun formatOffset(ms: Long): String {
@@ -397,12 +597,127 @@ class MainActivity : Activity() {
         return if (ms >= 0) String.format("+%.1fs", sec) else String.format("%.1fs", sec)
     }
 
-    /**
-     * Discovers Sonos speakers using SSDP multicast, then fetches full room & group topology.
-     */
+    // --- Adaptive Ambient Theme ---
+
+    private fun applyTheme(newTheme: AmbientTheme) {
+        theme = newTheme
+        rootLayout.background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(theme.bgTop, theme.bgBottom)
+        )
+        songTitleView.setTextColor(theme.activeText)
+        artistView.setTextColor(theme.subText)
+        roomBadgeView.setTextColor(theme.subText)
+        statusMessageView.setTextColor(theme.inactiveText)
+        equalizerView.setBarColor(theme.subText)
+
+        // Recolor existing lyric lines seamlessly
+        for (i in lineHolders.indices) {
+            val holder = lineHolders[i]
+            val lineColor = when {
+                !isSyncedLyrics -> theme.activeText
+                i == activeLineIndex -> theme.activeText
+                i < activeLineIndex -> theme.pastText
+                else -> theme.inactiveText
+            }
+            for (j in holder.wordViews.indices) {
+                val tv = holder.wordViews[j]
+                if (i == activeLineIndex && isSyncedLyrics) {
+                    val state = holder.wordStates[j]
+                    tv.setTextColor(if (state == WordState.UNPLAYED) theme.inactiveText else theme.activeText)
+                } else {
+                    tv.setTextColor(lineColor)
+                }
+            }
+        }
+    }
+
+    private fun extractAmbientTheme(bitmap: Bitmap): AmbientTheme {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return theme
+
+        fun sampleRegion(yStart: Int, yEnd: Int): Int {
+            var rSum = 0L
+            var gSum = 0L
+            var bSum = 0L
+            var count = 0L
+            val stepX = max(1, w / 12)
+            val stepY = max(1, (yEnd - yStart) / 6)
+            var y = yStart
+            while (y < yEnd) {
+                var x = 0
+                while (x < w) {
+                    val p = bitmap.getPixel(x, y)
+                    rSum += Color.red(p)
+                    gSum += Color.green(p)
+                    bSum += Color.blue(p)
+                    count++
+                    x += stepX
+                }
+                y += stepY
+            }
+            if (count == 0L) return Color.DKGRAY
+            return Color.rgb((rSum / count).toInt(), (gSum / count).toInt(), (bSum / count).toInt())
+        }
+
+        val topRaw = sampleRegion(0, h / 2)
+        val botRaw = sampleRegion(h / 2, h)
+        val avgR = (Color.red(topRaw) + Color.red(botRaw)) / 2.0
+        val avgG = (Color.green(topRaw) + Color.green(botRaw)) / 2.0
+        val avgB = (Color.blue(topRaw) + Color.blue(botRaw)) / 2.0
+        val luminance = (0.299 * avgR + 0.587 * avgG + 0.114 * avgB) / 255.0
+
+        return if (luminance > 0.52) {
+            // Soft pastel Apple TV / "Lover" style wash with deep tinted charcoal/plum ink
+            val bgTop = blendColors(topRaw, Color.parseColor("#FAF6FA"), 0.68f)
+            val bgBottom = blendColors(botRaw, Color.parseColor("#F5EEF6"), 0.62f)
+            val deepInk = blendColors(botRaw, Color.parseColor("#2A222C"), 0.80f)
+            AmbientTheme(
+                bgTop = bgTop,
+                bgBottom = bgBottom,
+                activeText = withAlpha(deepInk, 0.88f),
+                inactiveText = withAlpha(deepInk, 0.34f),
+                pastText = withAlpha(deepInk, 0.22f),
+                subText = withAlpha(deepInk, 0.72f),
+                glowColor = withAlpha(Color.WHITE, 0.90f),
+                isLight = true
+            )
+        } else {
+            // Rich moody Apple Music dark ambient wash with luminous white ink
+            val bgTop = blendColors(topRaw, Color.parseColor("#0E1118"), 0.52f)
+            val bgBottom = blendColors(botRaw, Color.parseColor("#07080D"), 0.68f)
+            AmbientTheme(
+                bgTop = bgTop,
+                bgBottom = bgBottom,
+                activeText = Color.parseColor("#FFFFFFFF"),
+                inactiveText = Color.parseColor("#59FFFFFF"),
+                pastText = Color.parseColor("#2EFFFFFF"),
+                subText = Color.parseColor("#B3FFFFFF"),
+                glowColor = Color.parseColor("#AAFFFFFF"),
+                isLight = false
+            )
+        }
+    }
+
+    private fun blendColors(c1: Int, c2: Int, ratioC2: Float): Int {
+        val r1 = 1f - ratioC2
+        val r = (Color.red(c1) * r1 + Color.red(c2) * ratioC2).toInt().coerceIn(0, 255)
+        val g = (Color.green(c1) * r1 + Color.green(c2) * ratioC2).toInt().coerceIn(0, 255)
+        val b = (Color.blue(c1) * r1 + Color.blue(c2) * ratioC2).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun withAlpha(color: Int, alphaFraction: Float): Int {
+        val a = (alphaFraction * 255).toInt().coerceIn(0, 255)
+        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
+    }
+
+    // --- Sonos Discovery & Polling ---
+
     private fun discoverSonosSpeakers(showPickerAfter: Boolean) {
         if (showPickerAfter) {
-            artistRoomView.text = "Scanning Wi-Fi for Sonos rooms..."
+            artistView.text = "Scanning Wi-Fi for Sonos rooms..."
         }
 
         networkExecutor.execute {
@@ -426,7 +741,6 @@ class MainActivity : Activity() {
                 val group = InetAddress.getByName("239.255.255.250")
                 val sendBytes = searchRequest.toByteArray(Charsets.UTF_8)
 
-                // Send twice for reliability on Wi-Fi
                 repeat(2) {
                     socket.send(DatagramPacket(sendBytes, sendBytes.size, group, 1900))
                 }
@@ -445,12 +759,10 @@ class MainActivity : Activity() {
                             if (!ip.isNullOrBlank()) foundIps.add(ip)
                         }
                     } catch (_: Exception) {
-                        // Timeout slice finished, continue until endTime
                     }
                 }
                 socket.close()
             } catch (_: Exception) {
-                // Ignore multicast failures; user can still enter IP manually
             } finally {
                 try {
                     if (multicastLock?.isHeld == true) multicastLock.release()
@@ -458,12 +770,10 @@ class MainActivity : Activity() {
                 }
             }
 
-            // Include saved speaker IP in case multicast is blocked by router
             prefs.getString("speaker_ip", null)?.let { if (it.isNotBlank()) foundIps.add(it) }
 
             val discovered = mutableListOf<SonosSpeaker>()
             if (foundIps.isNotEmpty()) {
-                // Try ZoneGroupTopology on the first responsive speaker to get ALL rooms & group coordinators
                 for (ip in foundIps) {
                     val topologySpeakers = fetchTopologySpeakers(ip)
                     if (topologySpeakers.isNotEmpty()) {
@@ -471,8 +781,6 @@ class MainActivity : Activity() {
                         break
                     }
                 }
-
-                // Fallback: query each speaker's device_description.xml directly
                 if (discovered.isEmpty()) {
                     for (ip in foundIps) {
                         val room = fetchRoomName(ip) ?: "Sonos ($ip)"
@@ -486,7 +794,6 @@ class MainActivity : Activity() {
                     speakers.clear()
                     speakers.addAll(discovered.sortedBy { it.name })
 
-                    // Update selected speaker with latest coordinator IP, or auto-pick first
                     val currentIp = selectedSpeaker?.ip
                     val match = speakers.find { it.ip == currentIp }
                     if (match != null) {
@@ -495,19 +802,16 @@ class MainActivity : Activity() {
                         selectSpeaker(speakers.first())
                     }
 
-                    if (showPickerAfter) {
-                        showSpeakerPickerDialog()
-                    }
+                    if (showPickerAfter) showSpeakerPickerDialog()
                 } else {
                     if (selectedSpeaker == null) {
-                        artistRoomView.text = "No Sonos found automatically"
+                        artistView.text = "No Sonos found automatically"
                         statusMessageView.visibility = View.VISIBLE
                         statusMessageView.text =
-                            "Couldn't auto-discover Sonos.\n\nTap 'Enter IP' at the top and type your speaker's IP address (found in Sonos App → Settings → About My System)."
+                            "Couldn't auto-discover Sonos.\n\nTap 'IP' below and enter your speaker's IP address."
+                        setControlsVisible(true)
                     }
-                    if (showPickerAfter) {
-                        showManualIpDialog()
-                    }
+                    if (showPickerAfter) showManualIpDialog()
                 }
             }
         }
@@ -519,9 +823,6 @@ class MainActivity : Activity() {
         return if (matcher.find()) matcher.group(1) else null
     }
 
-    /**
-     * Queries Sonos ZoneGroupTopology so we know every room name AND which speaker is the group coordinator.
-     */
     private fun fetchTopologySpeakers(anySonosIp: String): List<SonosSpeaker> {
         return try {
             val soapBody =
@@ -548,8 +849,7 @@ class MainActivity : Activity() {
                 val groupBody = groupMatcher.group(2) ?: ""
                 val coordinatorUuid = extractAttribute(groupAttrs, "Coordinator") ?: ""
 
-                // First pass: collect all members in this group
-                val groupMembers = mutableListOf<Triple<String, String, String>>() // name, ip, uuid
+                val groupMembers = mutableListOf<Triple<String, String, String>>()
                 val memberMatcher = memberPattern.matcher(groupBody)
                 while (memberMatcher.find()) {
                     val attrs = memberMatcher.group(1) ?: ""
@@ -594,11 +894,13 @@ class MainActivity : Activity() {
     private fun selectSpeaker(speaker: SonosSpeaker) {
         selectedSpeaker = speaker
         currentTrackKey = ""
+        currentArtKey = ""
         prefs.edit()
             .putString("speaker_ip", speaker.ip)
             .putString("speaker_name", speaker.name)
             .apply()
-        artistRoomView.text = "Connected to ${speaker.name}"
+        roomBadgeView.text = speaker.name
+        setControlsVisible(false)
         pollSelectedSpeaker()
     }
 
@@ -606,12 +908,8 @@ class MainActivity : Activity() {
         val names = speakers.map { "${it.name} (${it.ip})" }.toTypedArray()
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Choose Sonos Room")
-            .setItems(names) { _, which ->
-                selectSpeaker(speakers[which])
-            }
-            .setNeutralButton("Enter IP Manually") { _, _ ->
-                showManualIpDialog()
-            }
+            .setItems(names) { _, which -> selectSpeaker(speakers[which]) }
+            .setNeutralButton("Enter IP Manually") { _, _ -> showManualIpDialog() }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -640,9 +938,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /**
-     * Polls the selected Sonos speaker (or its group coordinator) for current song & timestamp.
-     */
     private fun pollSelectedSpeaker() {
         val speaker = selectedSpeaker ?: return
 
@@ -650,7 +945,6 @@ class MainActivity : Activity() {
             try {
                 val targetIp = speaker.coordinatorIp.ifBlank { speaker.ip }
 
-                // 1. Get Transport State (PLAYING / PAUSED_PLAYBACK / STOPPED)
                 val transportSoap =
                     """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">""" +
                     """<s:Body><u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo></s:Body></s:Envelope>"""
@@ -664,7 +958,6 @@ class MainActivity : Activity() {
                 val transportState = extractXmlTag(transportResp ?: "", "CurrentTransportState") ?: "STOPPED"
                 val playing = transportState == "PLAYING"
 
-                // 2. Get Position & Track Metadata
                 val posSoap =
                     """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">""" +
                     """<s:Body><u:GetPositionInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetPositionInfo></s:Body></s:Envelope>"""
@@ -676,7 +969,6 @@ class MainActivity : Activity() {
                     body = posSoap
                 ) ?: return@execute
 
-                // If speaker was recently grouped and is no longer coordinator, refresh topology
                 val trackUri = extractXmlTag(posResp, "TrackURI") ?: ""
                 if (trackUri.startsWith("x-rincon:")) {
                     val refreshed = fetchTopologySpeakers(speaker.ip)
@@ -695,8 +987,12 @@ class MainActivity : Activity() {
                 var title = unescapeXml(extractXmlTag(didlXml, "dc:title") ?: "")
                 var artist = unescapeXml(extractXmlTag(didlXml, "dc:creator") ?: "")
                 val album = unescapeXml(extractXmlTag(didlXml, "upnp:album") ?: "")
+                var artUri = unescapeXml(extractXmlTag(didlXml, "upnp:albumArtURI") ?: "").trim()
 
-                // Handle live radio streamContent fallback (e.g. "Artist - Song Title")
+                if (artUri.startsWith("/")) {
+                    artUri = "http://$targetIp:1400$artUri"
+                }
+
                 if (artist.isBlank()) {
                     val streamContent = unescapeXml(extractXmlTag(didlXml, "r:streamContent") ?: "")
                     if (streamContent.contains(" - ")) {
@@ -710,6 +1006,7 @@ class MainActivity : Activity() {
                     title = title.trim(),
                     artist = artist.trim(),
                     album = album.trim(),
+                    albumArtUri = artUri,
                     durationSec = (parseTimeToMs(durationStr) / 1000L).toInt(),
                     positionMs = parseTimeToMs(relTimeStr),
                     isPlaying = playing
@@ -717,26 +1014,27 @@ class MainActivity : Activity() {
 
                 uiHandler.post { handleTrackUpdate(speaker.name, info) }
             } catch (_: Exception) {
-                // Keep trying silently on transient Wi-Fi blips
             }
         }
     }
 
     private fun handleTrackUpdate(roomName: String, info: TrackInfo) {
         isCurrentlyPlaying = info.isPlaying
+        equalizerView.setPlaying(info.isPlaying)
+        roomBadgeView.text = roomName
 
         if (info.title.isBlank()) {
             songTitleView.text = "Nothing Playing"
-            artistRoomView.text = roomName
+            artistView.text = roomName
             statusMessageView.visibility = View.VISIBLE
             statusMessageView.text = "Play a song on $roomName to see synchronized lyrics."
             lyricsContainer.removeAllViews()
+            lineHolders.clear()
             lyricLines = emptyList()
             currentTrackKey = ""
             return
         }
 
-        // Smoothly sync local clock to Sonos position
         val now = SystemClock.elapsedRealtime()
         val estimatedPos = if (isCurrentlyPlaying) {
             syncedPositionMs + (now - syncedAtRealtimeMs)
@@ -747,37 +1045,95 @@ class MainActivity : Activity() {
         val trackKey = "${info.artist}|${info.title}".lowercase()
         val trackChanged = trackKey != currentTrackKey
 
-        if (trackChanged || kotlin.math.abs(info.positionMs - estimatedPos) > 1200L) {
+        if (trackChanged || abs(info.positionMs - estimatedPos) > 1200L) {
             syncedPositionMs = info.positionMs
             syncedAtRealtimeMs = now
         }
 
-        val statusDot = if (info.isPlaying) "●" else "❚❚"
         songTitleView.text = info.title
-        artistRoomView.text = if (info.artist.isNotBlank()) {
-            "$statusDot  ${info.artist}  •  $roomName"
-        } else {
-            "$statusDot  $roomName"
-        }
+        artistView.text = info.artist.ifBlank { roomName }
 
         if (trackChanged) {
             currentTrackKey = trackKey
             activeLineIndex = -1
             lyricLines = emptyList()
+            lineHolders.clear()
             lyricsContainer.removeAllViews()
             statusMessageView.visibility = View.VISIBLE
-            statusMessageView.text = "Finding lyrics for\n“${info.title}”..."
+            statusMessageView.text = "Finding lyrics..."
             fetchLyricsFromLrclib(info, trackKey)
+            fetchAlbumArtwork(info, trackKey)
         }
     }
 
-    /**
-     * Fetches synchronized LRC lyrics from LRCLIB (with smart cleaned-title search fallback).
-     */
+    // --- Album Artwork Fetching (Sonos Direct + High-Res iTunes Fallback) ---
+
+    private fun fetchAlbumArtwork(info: TrackInfo, expectedTrackKey: String) {
+        val artKey = "${info.albumArtUri}|${info.artist}|${info.title}"
+        if (artKey == currentArtKey) return
+        currentArtKey = artKey
+
+        artExecutor.execute {
+            var bmp: Bitmap? = null
+
+            // 1. Try direct Sonos albumArtURI first
+            if (info.albumArtUri.isNotBlank()) {
+                bmp = downloadBitmap(info.albumArtUri)
+            }
+
+            // 2. Fallback to high-res iTunes Search artwork
+            if (bmp == null && info.title.isNotBlank()) {
+                try {
+                    val q = URLEncoder.encode("${info.artist} ${cleanTrackTitle(info.title)}".trim(), "UTF-8")
+                    val json = httpGetJsonObject("https://itunes.apple.com/search?term=$q&entity=song&limit=1")
+                    val results = json?.optJSONArray("results")
+                    if (results != null && results.length() > 0) {
+                        val art100 = results.optJSONObject(0)?.optString("artworkUrl100").orEmpty()
+                        if (art100.isNotBlank()) {
+                            bmp = downloadBitmap(art100.replace("100x100bb", "600x600bb"))
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (bmp != null) {
+                val extractedTheme = extractAmbientTheme(bmp)
+                uiHandler.post {
+                    if (currentTrackKey != expectedTrackKey) return@post
+                    albumArtView.alpha = 0f
+                    albumArtView.setImageBitmap(bmp)
+                    albumArtView.animate().alpha(1f).setDuration(420L).start()
+                    applyTheme(extractedTheme)
+                }
+            }
+        }
+    }
+
+    private fun downloadBitmap(urlStr: String): Bitmap? {
+        return try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                instanceFollowRedirects = true
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val bmp = BitmapFactory.decodeStream(conn.inputStream)
+            conn.disconnect()
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // --- Lyrics Fetching & Word-by-Word Parsing ---
+
     private fun fetchLyricsFromLrclib(info: TrackInfo, expectedTrackKey: String) {
         lyricsExecutor.execute {
             try {
-                // Attempt 1: Exact match endpoint
                 val exactUrl = buildString {
                     append("https://lrclib.net/api/get?")
                     append("artist_name=").append(URLEncoder.encode(info.artist, "UTF-8"))
@@ -792,13 +1148,11 @@ class MainActivity : Activity() {
 
                 var resultObj = httpGetJsonObject(exactUrl)
 
-                // Attempt 2: Cleaned search fallback (handles "Remastered", "(feat. ...)", etc.)
                 if (resultObj == null || (resultObj.optString("syncedLyrics").isBlank() && resultObj.optString("plainLyrics").isBlank())) {
                     val cleanTitle = cleanTrackTitle(info.title)
                     val query = URLEncoder.encode("${info.artist} $cleanTitle".trim(), "UTF-8")
                     val searchArr = httpGetJsonArray("https://lrclib.net/api/search?q=$query")
                     if (searchArr != null && searchArr.length() > 0) {
-                        // Prefer first result that actually has synced lyrics
                         for (i in 0 until searchArr.length()) {
                             val candidate = searchArr.optJSONObject(i) ?: continue
                             if (candidate.optString("syncedLyrics").isNotBlank()) {
@@ -806,9 +1160,7 @@ class MainActivity : Activity() {
                                 break
                             }
                         }
-                        if (resultObj == null) {
-                            resultObj = searchArr.optJSONObject(0)
-                        }
+                        if (resultObj == null) resultObj = searchArr.optJSONObject(0)
                     }
                 }
 
@@ -822,21 +1174,24 @@ class MainActivity : Activity() {
                     when {
                         synced.isNotBlank() && synced != "null" -> {
                             isSyncedLyrics = true
-                            lyricLines = parseLrc(synced)
+                            lyricLines = parseLrcWithWords(synced)
                             renderLyricsViews()
                         }
                         plain.isNotBlank() && plain != "null" -> {
                             isSyncedLyrics = false
-                            lyricLines = plain.lines().filter { it.isNotBlank() }.map { LyricLine(0L, it.trim()) }
+                            lyricLines = plain.lines().filter { it.isNotBlank() }.map { raw ->
+                                val t = raw.trim()
+                                LyricLine(0L, t, t.split(Regex("\\s+")).map { LyricWord(it, 0L, 0L, false) })
+                            }
                             renderLyricsViews()
                         }
                         instrumental -> {
                             statusMessageView.visibility = View.VISIBLE
-                            statusMessageView.text = "♪  Instrumental Track  ♪"
+                            statusMessageView.text = "♪  Instrumental"
                         }
                         else -> {
                             statusMessageView.visibility = View.VISIBLE
-                            statusMessageView.text = "No lyrics found for\n“${info.title}”"
+                            statusMessageView.text = "No lyrics found for “${info.title}”."
                         }
                     }
                 }
@@ -844,7 +1199,7 @@ class MainActivity : Activity() {
                 uiHandler.post {
                     if (currentTrackKey == expectedTrackKey) {
                         statusMessageView.visibility = View.VISIBLE
-                        statusMessageView.text = "Couldn't reach lyrics server.\nCheck your internet connection."
+                        statusMessageView.text = "Couldn't reach lyrics server."
                     }
                 }
             }
@@ -860,48 +1215,134 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Parses standard LRC timestamped lyrics into sorted (timeMs, text) pairs.
+     * Parses both Enhanced LRC (<mm:ss.xx> word-level timestamps) and standard LRC
+     * (computing natural syllable-weighted word timings so every synced song flows word-by-word).
      */
-    private fun parseLrc(lrcText: String): List<LyricLine> {
-        val lines = mutableListOf<LyricLine>()
-        val timePattern = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]")
+    private fun parseLrcWithWords(lrcText: String): List<LyricLine> {
+        val rawEntries = mutableListOf<Pair<Long, String>>()
+        val lineTimePattern = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]")
 
         for (rawLine in lrcText.lines()) {
-            val matcher = timePattern.matcher(rawLine)
+            val matcher = lineTimePattern.matcher(rawLine)
             val timestamps = mutableListOf<Long>()
-            var lastMatchEnd = 0
-
+            var lastEnd = 0
             while (matcher.find()) {
-                val min = matcher.group(1)?.toLongOrNull() ?: 0L
-                val sec = matcher.group(2)?.toLongOrNull() ?: 0L
-                val fracStr = matcher.group(3) ?: "0"
-                val millis = when (fracStr.length) {
-                    1 -> fracStr.toLong() * 100L
-                    2 -> fracStr.toLong() * 10L
-                    else -> fracStr.take(3).toLongOrNull() ?: 0L
-                }
-                timestamps.add(min * 60_000L + sec * 1_000L + millis)
-                lastMatchEnd = matcher.end()
+                timestamps.add(parseTimestampMatch(matcher.group(1), matcher.group(2), matcher.group(3)))
+                lastEnd = matcher.end()
             }
-
-            val lyricText = rawLine.substring(lastMatchEnd).trim()
-            if (timestamps.isNotEmpty() && lyricText.isNotEmpty()) {
+            val content = rawLine.substring(lastEnd).trim()
+            if (timestamps.isNotEmpty() && content.isNotEmpty()) {
                 for (ts in timestamps) {
-                    lines.add(LyricLine(ts, lyricText))
+                    rawEntries.add(ts to content)
                 }
             }
         }
 
-        return lines.sortedBy { it.timeMs }
+        val sorted = rawEntries.sortedBy { it.first }
+        val wordTagPattern = Pattern.compile("<(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?>([^<]+)")
+        val result = mutableListOf<LyricLine>()
+
+        for (i in sorted.indices) {
+            val (lineStartMs, rawContent) = sorted[i]
+            val nextLineStartMs = if (i + 1 < sorted.size) sorted[i + 1].first else lineStartMs + 4500L
+            val gapMs = max(800L, nextLineStartMs - lineStartMs)
+
+            // Check if this line uses Enhanced LRC word tags
+            val wordMatcher = wordTagPattern.matcher(rawContent)
+            val enhancedTokens = mutableListOf<Pair<Long, String>>()
+            while (wordMatcher.find()) {
+                val wTs = parseTimestampMatch(wordMatcher.group(1), wordMatcher.group(2), wordMatcher.group(3))
+                val wText = wordMatcher.group(4)?.trim().orEmpty()
+                if (wText.isNotEmpty()) {
+                    for (sub in wText.split(Regex("\\s+"))) {
+                        if (sub.isNotEmpty()) enhancedTokens.add(wTs to sub)
+                    }
+                }
+            }
+
+            if (enhancedTokens.isNotEmpty()) {
+                val words = mutableListOf<LyricWord>()
+                for (wIdx in enhancedTokens.indices) {
+                    val (wStart, wText) = enhancedTokens[wIdx]
+                    val wEnd = if (wIdx + 1 < enhancedTokens.size) {
+                        max(wStart + 160L, enhancedTokens[wIdx + 1].first)
+                    } else {
+                        min(nextLineStartMs, wStart + 900L)
+                    }
+                    val dur = wEnd - wStart
+                    val emphasized = dur >= 520L || wText.endsWith("!") || (wIdx == enhancedTokens.lastIndex && dur >= 420L)
+                    words.add(LyricWord(wText, wStart, wEnd, emphasized))
+                }
+                val cleanText = enhancedTokens.joinToString(" ") { it.second }
+                result.add(LyricLine(lineStartMs, cleanText, words))
+            } else {
+                // Standard LRC: distribute vocal duration smoothly across words by syllable weight
+                val tokens = rawContent.split(Regex("\\s+")).filter { it.isNotBlank() }
+                if (tokens.isEmpty()) continue
+
+                val usableDuration = min(gapMs - 100L, max(1400L, tokens.size * 480L)).coerceAtLeast(600L)
+                val weights = tokens.mapIndexed { idx, token ->
+                    var w = estimateSyllables(token).toDouble()
+                    if (token.endsWith(",") || token.endsWith(";") || token.endsWith("...")) w += 0.7
+                    if (token.endsWith("!") || token.endsWith("?")) w += 0.9
+                    if (idx == tokens.lastIndex) w += 0.85 // Singers naturally hold the final word
+                    w
+                }
+                val totalWeight = weights.sum().coerceAtLeast(1.0)
+
+                val words = mutableListOf<LyricWord>()
+                var cursorMs = lineStartMs.toDouble()
+                for (idx in tokens.indices) {
+                    val wDur = (usableDuration * (weights[idx] / totalWeight)).toLong().coerceAtLeast(140L)
+                    val wStart = cursorMs.toLong()
+                    val wEnd = wStart + wDur
+                    val token = tokens[idx]
+                    val emphasized = wDur >= 540L ||
+                        token.endsWith("!") ||
+                        (idx == tokens.lastIndex && wDur >= 440L) ||
+                        (token.length >= 3 && token == token.uppercase() && token.any { it.isLetter() })
+                    words.add(LyricWord(token, wStart, wEnd, emphasized))
+                    cursorMs += wDur
+                }
+                result.add(LyricLine(lineStartMs, rawContent, words))
+            }
+        }
+
+        return result
     }
 
-    /**
-     * Renders all lyric lines into the scrollable container.
-     */
+    private fun estimateSyllables(word: String): Int {
+        val clean = word.lowercase().replace(Regex("[^a-z]"), "")
+        if (clean.length <= 3) return 1
+        var count = 0
+        var prevVowel = false
+        for (ch in clean) {
+            val isVowel = ch in "aeiouy"
+            if (isVowel && !prevVowel) count++
+            prevVowel = isVowel
+        }
+        if (clean.endsWith("e") && count > 1) count--
+        return max(1, count)
+    }
+
+    private fun parseTimestampMatch(minStr: String?, secStr: String?, fracStr: String?): Long {
+        val min = minStr?.toLongOrNull() ?: 0L
+        val sec = secStr?.toLongOrNull() ?: 0L
+        val frac = fracStr ?: "0"
+        val millis = when (frac.length) {
+            1 -> frac.toLong() * 100L
+            2 -> frac.toLong() * 10L
+            else -> frac.take(3).toLongOrNull() ?: 0L
+        }
+        return min * 60_000L + sec * 1_000L + millis
+    }
+
+    // --- Rendering Word-by-Word Lyrics ---
+
     private fun renderLyricsViews() {
         val dp = resources.displayMetrics.density
         lyricsContainer.removeAllViews()
-        lyricViews.clear()
+        lineHolders.clear()
         activeLineIndex = -1
 
         if (lyricLines.isEmpty()) {
@@ -912,30 +1353,54 @@ class MainActivity : Activity() {
 
         statusMessageView.visibility = View.GONE
 
+        val fontSize = if (isLandscape) 34f else 28f
+        val wordGap = (if (isLandscape) 10 else 8) * dp
+        val lineGap = (if (isLandscape) 8 else 6) * dp
+
         for (line in lyricLines) {
-            val tv = TextView(this).apply {
-                text = line.text
-                textSize = if (isSyncedLyrics) 22f else 21f
-                setTextColor(if (isSyncedLyrics) Color.parseColor("#88FFFFFF") else Color.parseColor("#E2E8F0"))
-                gravity = Gravity.CENTER_HORIZONTAL
-                setLineSpacing(6 * dp, 1.0f)
-                setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+            val wrapLayout = WordWrapLayout(this, wordGap.toInt(), lineGap.toInt()).apply {
+                clipChildren = false
+                clipToPadding = false
+                setPadding((4 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt(), (18 * dp).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
                 setOnClickListener { toggleControlsVisibility() }
             }
-            lyricViews.add(tv)
-            lyricsContainer.addView(tv)
+
+            val wordViews = mutableListOf<TextView>()
+            val wordStates = mutableListOf<WordState>()
+
+            for (word in line.words) {
+                val tv = TextView(this).apply {
+                    text = word.text
+                    textSize = fontSize
+                    setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD))
+                    setTextColor(if (isSyncedLyrics) theme.inactiveText else theme.activeText)
+                    includeFontPadding = false
+                    setOnClickListener { toggleControlsVisibility() }
+                }
+                wordViews.add(tv)
+                wordStates.add(WordState.UNPLAYED)
+                wrapLayout.addView(tv)
+            }
+
+            lineHolders.add(LineViewHolder(wrapLayout, wordViews, wordStates))
+            lyricsContainer.addView(wrapLayout)
         }
 
         lyricsScrollView.scrollTo(0, 0)
-        updateHighlightedLyric()
+        updateHighlightedLyrics(forceRefresh = true)
     }
 
     /**
-     * Highlights the currently sung line and smoothly centers it on screen.
+     * Updates active line scrolling + individual word bounce & soft glow in real time.
      */
-    private fun updateHighlightedLyric() {
-        if (!isSyncedLyrics || lyricLines.isEmpty() || lyricViews.isEmpty()) return
+    private fun updateHighlightedLyrics(forceRefresh: Boolean = false) {
+        if (!isSyncedLyrics || lyricLines.isEmpty() || lineHolders.isEmpty()) return
 
+        val dp = resources.displayMetrics.density
         val now = SystemClock.elapsedRealtime()
         val currentPosMs = (if (isCurrentlyPlaying) {
             syncedPositionMs + (now - syncedAtRealtimeMs)
@@ -943,46 +1408,243 @@ class MainActivity : Activity() {
             syncedPositionMs
         }) + manualOffsetMs
 
-        // Find the latest line whose timestamp is <= current playback time
-        var newIndex = -1
+        var newLineIndex = -1
         for (i in lyricLines.indices) {
             if (lyricLines[i].timeMs <= currentPosMs) {
-                newIndex = i
+                newLineIndex = i
             } else {
                 break
             }
         }
 
-        if (newIndex == activeLineIndex) return
-        activeLineIndex = newIndex
+        val lineChanged = newLineIndex != activeLineIndex || forceRefresh
+        if (lineChanged) {
+            val prevIndex = activeLineIndex
+            activeLineIndex = newLineIndex
 
-        for (i in lyricViews.indices) {
-            val tv = lyricViews[i]
-            when {
-                i == activeLineIndex -> {
-                    tv.setTextColor(Color.WHITE)
-                    tv.textSize = 30f
-                    tv.setTypeface(null, Typeface.BOLD)
+            // Reset & recolor non-active lines smoothly
+            for (i in lineHolders.indices) {
+                val holder = lineHolders[i]
+                if (i != activeLineIndex) {
+                    val targetColor = if (i < activeLineIndex) theme.pastText else theme.inactiveText
+                    val targetScale = if (i < activeLineIndex) 0.96f else 0.98f
+                    holder.container.animate()
+                        .scaleX(targetScale)
+                        .scaleY(targetScale)
+                        .setDuration(320L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+
+                    for (w in holder.wordViews.indices) {
+                        val tv = holder.wordViews[w]
+                        tv.setTextColor(targetColor)
+                        tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                        if (holder.wordStates[w] != WordState.UNPLAYED || i == prevIndex) {
+                            tv.animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(240L).start()
+                            holder.wordStates[w] = WordState.UNPLAYED
+                        }
+                    }
+                } else {
+                    holder.container.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(300L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
                 }
-                i < activeLineIndex -> {
-                    tv.setTextColor(Color.parseColor("#4DFFFFFF"))
-                    tv.textSize = 21f
-                    tv.setTypeface(null, Typeface.NORMAL)
-                }
-                else -> {
-                    tv.setTextColor(Color.parseColor("#99FFFFFF"))
-                    tv.textSize = 22f
-                    tv.setTypeface(null, Typeface.NORMAL)
+            }
+
+            // Smoothly scroll so the active line sits gracefully in the upper-middle sweet spot
+            if (activeLineIndex in lineHolders.indices) {
+                val activeView = lineHolders[activeLineIndex].container
+                activeView.post {
+                    val anchorRatio = if (isLandscape) 0.36f else 0.30f
+                    val targetY = activeView.top - (lyricsScrollView.height * anchorRatio).toInt()
+                    lyricsScrollView.smoothScrollTo(0, targetY.coerceAtLeast(0))
                 }
             }
         }
 
-        // Center the active line smoothly in the ScrollView
-        if (activeLineIndex in lyricViews.indices) {
-            val activeView = lyricViews[activeLineIndex]
-            activeView.post {
-                val targetY = (activeView.top + activeView.height / 2) - (lyricsScrollView.height / 2)
-                lyricsScrollView.smoothScrollTo(0, targetY.coerceAtLeast(0))
+        // Word-by-word emphasis bounce & soft glow on the active line
+        if (activeLineIndex in lineHolders.indices) {
+            val line = lyricLines[activeLineIndex]
+            val holder = lineHolders[activeLineIndex]
+
+            for (wIdx in line.words.indices) {
+                val word = line.words[wIdx]
+                val tv = holder.wordViews[wIdx]
+
+                val newState = when {
+                    currentPosMs < word.startMs -> WordState.UNPLAYED
+                    currentPosMs <= word.endMs -> WordState.ACTIVE
+                    else -> WordState.SUNG
+                }
+
+                if (newState != holder.wordStates[wIdx] || forceRefresh) {
+                    holder.wordStates[wIdx] = newState
+                    when (newState) {
+                        WordState.UNPLAYED -> {
+                            tv.setTextColor(theme.inactiveText)
+                            tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                            tv.animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(150L).start()
+                        }
+                        WordState.ACTIVE -> {
+                            tv.setTextColor(theme.activeText)
+                            if (word.isEmphasized) {
+                                // Expressive float, gentle overshoot bounce & soft luminous glow
+                                tv.setShadowLayer(16f * dp / 2f, 0f, 0f, theme.glowColor)
+                                tv.animate()
+                                    .translationY(-4.5f * dp)
+                                    .scaleX(1.07f)
+                                    .scaleY(1.07f)
+                                    .setDuration(260L)
+                                    .setInterpolator(OvershootInterpolator(1.7f))
+                                    .start()
+                            } else {
+                                // Subtle crisp lift & soft glow
+                                tv.setShadowLayer(8f * dp / 2f, 0f, 0f, theme.glowColor)
+                                tv.animate()
+                                    .translationY(-2.0f * dp)
+                                    .scaleX(1.03f)
+                                    .scaleY(1.03f)
+                                    .setDuration(180L)
+                                    .setInterpolator(DecelerateInterpolator())
+                                    .start()
+                            }
+                        }
+                        WordState.SUNG -> {
+                            tv.setTextColor(theme.activeText)
+                            tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                            tv.animate()
+                                .translationY(0f)
+                                .scaleX(1f)
+                                .scaleY(1f)
+                                .setDuration(240L)
+                                .setInterpolator(DecelerateInterpolator())
+                                .start()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Custom Views: WordWrapLayout & Mini Equalizer ---
+
+    /**
+     * Lightweight FlowLayout so each word in a lyric line can bounce & glow independently
+     * while wrapping naturally across lines.
+     */
+    private class WordWrapLayout(
+        context: Context,
+        private val horizontalGap: Int,
+        private val verticalGap: Int
+    ) : ViewGroup(context) {
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val maxWidth = max(1, MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight)
+            var lineWidth = 0
+            var lineHeight = 0
+            var totalHeight = paddingTop + paddingBottom
+
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child.visibility == View.GONE) continue
+                child.measure(
+                    MeasureSpec.makeMeasureSpec(maxWidth, MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                )
+                val cw = child.measuredWidth
+                val ch = child.measuredHeight
+
+                if (lineWidth > 0 && lineWidth + cw > maxWidth) {
+                    totalHeight += lineHeight + verticalGap
+                    lineWidth = cw + horizontalGap
+                    lineHeight = ch
+                } else {
+                    lineWidth += cw + horizontalGap
+                    lineHeight = max(lineHeight, ch)
+                }
+            }
+            totalHeight += lineHeight
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), totalHeight)
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val maxWidth = max(1, (r - l) - paddingLeft - paddingRight)
+            var x = paddingLeft
+            var y = paddingTop
+            var lineHeight = 0
+
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child.visibility == View.GONE) continue
+                val cw = child.measuredWidth
+                val ch = child.measuredHeight
+
+                if (x > paddingLeft && (x - paddingLeft) + cw > maxWidth) {
+                    x = paddingLeft
+                    y += lineHeight + verticalGap
+                    lineHeight = 0
+                }
+                child.layout(x, y, x + cw, y + ch)
+                x += cw + horizontalGap
+                lineHeight = max(lineHeight, ch)
+            }
+        }
+    }
+
+    /**
+     * Minimal 3-bar animated equalizer icon (matches the little bars next to "Lover").
+     */
+    private class EqualizerView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private var playing = false
+        private var phase = 0f
+
+        private val animator = object : Runnable {
+            override fun run() {
+                if (!playing) return
+                phase += 0.25f
+                invalidate()
+                postDelayed(this, 60L)
+            }
+        }
+
+        fun setBarColor(color: Int) {
+            paint.color = color
+            invalidate()
+        }
+
+        fun setPlaying(isPlaying: Boolean) {
+            if (playing == isPlaying) return
+            playing = isPlaying
+            removeCallbacks(animator)
+            if (playing) post(animator) else invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val barW = w / 5f
+            val gap = barW * 0.7f
+            val offsets = floatArrayOf(0f, 1.8f, 3.4f)
+
+            for (i in 0 until 3) {
+                val frac = if (playing) {
+                    (0.28f + 0.72f * ((sin((phase + offsets[i]).toDouble()) + 1.0) / 2.0)).toFloat()
+                } else {
+                    0.28f + i * 0.12f
+                }
+                val left = i * (barW + gap)
+                val top = h * (1f - frac)
+                canvas.drawRoundRect(left, top, left + barW, h, barW / 2f, barW / 2f, paint)
             }
         }
     }
@@ -1025,7 +1687,7 @@ class MainActivity : Activity() {
                 requestMethod = "GET"
                 connectTimeout = 5000
                 readTimeout = 5000
-                setRequestProperty("User-Agent", "SonosLyricsAndroid/1.0")
+                setRequestProperty("User-Agent", "SonosLyricsAndroid/2.0")
             }
             if (conn.responseCode !in 200..299) {
                 conn.disconnect()
