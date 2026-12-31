@@ -143,6 +143,7 @@ class MainActivity : Activity() {
     private var syncedAtRealtimeMs: Long = 0L
     private var manualOffsetMs: Long = 0L
     private var controlsVisible: Boolean = false
+    private var idlePollCount: Int = 0
 
     // Current adaptive color theme (defaults to a soft dark slate before artwork loads)
     private var theme = AmbientTheme(
@@ -789,17 +790,35 @@ class MainActivity : Activity() {
                 }
             }
 
+            // Check if any discovered room is actively playing right now
+            val playingRoom = discovered
+                .distinctBy { it.coordinatorIp }
+                .firstOrNull { isSpeakerPlaying(it.coordinatorIp) }
+
             uiHandler.post {
                 if (discovered.isNotEmpty()) {
                     speakers.clear()
                     speakers.addAll(discovered.sortedBy { it.name })
 
                     val currentIp = selectedSpeaker?.ip
+                    val currentName = selectedSpeaker?.name
                     val match = speakers.find { it.ip == currentIp }
-                    if (match != null) {
-                        selectedSpeaker = match
-                    } else if (selectedSpeaker == null) {
-                        selectSpeaker(speakers.first())
+                        ?: speakers.find { it.name.equals(currentName, ignoreCase = true) }
+
+                    when {
+                        playingRoom != null && (match == null || !isCurrentlyPlaying) -> {
+                            selectSpeaker(playingRoom)
+                        }
+                        match != null -> {
+                            selectedSpeaker = match
+                            prefs.edit()
+                                .putString("speaker_ip", match.ip)
+                                .putString("speaker_name", match.name)
+                                .apply()
+                        }
+                        else -> {
+                            selectSpeaker(speakers.first())
+                        }
                     }
 
                     if (showPickerAfter) showSpeakerPickerDialog()
@@ -841,7 +860,8 @@ class MainActivity : Activity() {
 
             val result = mutableListOf<SonosSpeaker>()
             val groupPattern = Pattern.compile("<ZoneGroup\\s+([^>]+)>(.*?)</ZoneGroup>", Pattern.DOTALL)
-            val memberPattern = Pattern.compile("<ZoneGroupMember\\s+([^/>]+)")
+            // Use [^>]+ so forward slashes inside Location="http://..." do not cut off the match
+            val memberPattern = Pattern.compile("<ZoneGroupMember\\s+([^>]+)>")
 
             val groupMatcher = groupPattern.matcher(stateXml)
             while (groupMatcher.find()) {
@@ -849,7 +869,8 @@ class MainActivity : Activity() {
                 val groupBody = groupMatcher.group(2) ?: ""
                 val coordinatorUuid = extractAttribute(groupAttrs, "Coordinator") ?: ""
 
-                val groupMembers = mutableListOf<Triple<String, String, String>>()
+                val allMembersByUuid = mutableMapOf<String, String>()
+                val visibleMembers = mutableListOf<Triple<String, String, String>>()
                 val memberMatcher = memberPattern.matcher(groupBody)
                 while (memberMatcher.find()) {
                     val attrs = memberMatcher.group(1) ?: ""
@@ -858,16 +879,19 @@ class MainActivity : Activity() {
                     val uuid = extractAttribute(attrs, "UUID") ?: ""
                     val location = extractAttribute(attrs, "Location") ?: ""
                     val ip = extractIpFromLocation(location) ?: continue
+                    if (uuid.isNotBlank()) {
+                        allMembersByUuid[uuid] = ip
+                    }
                     if (invisible != "1") {
-                        groupMembers.add(Triple(name, ip, uuid))
+                        visibleMembers.add(Triple(name, ip, uuid))
                     }
                 }
 
-                val coordIp = groupMembers.find { it.third == coordinatorUuid }?.second
-                    ?: groupMembers.firstOrNull()?.second
+                val coordIp = allMembersByUuid[coordinatorUuid]
+                    ?: visibleMembers.firstOrNull()?.second
                     ?: continue
 
-                for ((name, ip, uuid) in groupMembers) {
+                for ((name, ip, uuid) in visibleMembers) {
                     result.add(SonosSpeaker(name = name, ip = ip, uuid = uuid, coordinatorIp = coordIp))
                 }
             }
@@ -875,6 +899,20 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun isSpeakerPlaying(ip: String): Boolean {
+        val transportSoap =
+            """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">""" +
+            """<s:Body><u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo></s:Body></s:Envelope>"""
+        val resp = sendSoapRequest(
+            ip = ip,
+            path = "/MediaRenderer/AVTransport/Control",
+            soapAction = "\"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo\"",
+            body = transportSoap
+        ) ?: return false
+        val state = extractXmlTag(resp, "CurrentTransportState") ?: ""
+        return state == "PLAYING" || state == "TRANSITIONING"
     }
 
     private fun fetchRoomName(ip: String): String? {
@@ -956,7 +994,7 @@ class MainActivity : Activity() {
                     body = transportSoap
                 )
                 val transportState = extractXmlTag(transportResp ?: "", "CurrentTransportState") ?: "STOPPED"
-                val playing = transportState == "PLAYING"
+                val playing = transportState == "PLAYING" || transportState == "TRANSITIONING"
 
                 val posSoap =
                     """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">""" +
@@ -973,6 +1011,7 @@ class MainActivity : Activity() {
                 if (trackUri.startsWith("x-rincon:")) {
                     val refreshed = fetchTopologySpeakers(speaker.ip)
                     val updated = refreshed.find { it.ip == speaker.ip }
+                        ?: refreshed.find { it.name.equals(speaker.name, ignoreCase = true) }
                     if (updated != null && updated.coordinatorIp != targetIp) {
                         selectedSpeaker = updated
                         return@execute
@@ -989,17 +1028,62 @@ class MainActivity : Activity() {
                 val album = unescapeXml(extractXmlTag(didlXml, "upnp:album") ?: "")
                 var artUri = unescapeXml(extractXmlTag(didlXml, "upnp:albumArtURI") ?: "").trim()
 
-                if (artUri.startsWith("/")) {
-                    artUri = "http://$targetIp:1400$artUri"
-                }
-
                 if (artist.isBlank()) {
                     val streamContent = unescapeXml(extractXmlTag(didlXml, "r:streamContent") ?: "")
                     if (streamContent.contains(" - ")) {
                         val parts = streamContent.split(" - ", limit = 2)
                         artist = parts[0].trim()
                         title = parts[1].trim()
+                    } else if (streamContent.isNotBlank() && title.isBlank()) {
+                        title = streamContent.trim()
                     }
+                }
+
+                // Fallback to GetMediaInfo for streams/radio/AirPlay that store metadata there
+                if (title.isBlank()) {
+                    val mediaSoap =
+                        """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">""" +
+                        """<s:Body><u:GetMediaInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetMediaInfo></s:Body></s:Envelope>"""
+                    val mediaResp = sendSoapRequest(
+                        ip = targetIp,
+                        path = "/MediaRenderer/AVTransport/Control",
+                        soapAction = "\"urn:schemas-upnp-org:service:AVTransport:1#GetMediaInfo\"",
+                        body = mediaSoap
+                    )
+                    if (!mediaResp.isNullOrBlank()) {
+                        val mediaDidl = unescapeXml(extractXmlTag(mediaResp, "CurrentURIMetaData") ?: "")
+                        if (title.isBlank()) title = unescapeXml(extractXmlTag(mediaDidl, "dc:title") ?: "")
+                        if (artist.isBlank()) artist = unescapeXml(extractXmlTag(mediaDidl, "dc:creator") ?: "")
+                        if (artUri.isBlank()) artUri = unescapeXml(extractXmlTag(mediaDidl, "upnp:albumArtURI") ?: "").trim()
+                    }
+                }
+
+                if (artUri.startsWith("/")) {
+                    artUri = "http://$targetIp:1400$artUri"
+                }
+
+                // If this room is completely idle, check if another room in the house is actively playing
+                if (!playing && title.isBlank()) {
+                    idlePollCount++
+                    if (idlePollCount % 3 == 1) {
+                        val refreshed = fetchTopologySpeakers(speaker.ip)
+                        val candidates = if (refreshed.isNotEmpty()) refreshed else speakers.toList()
+                        val activeOther = candidates
+                            .distinctBy { it.coordinatorIp }
+                            .firstOrNull { it.coordinatorIp != targetIp && isSpeakerPlaying(it.coordinatorIp) }
+                        if (activeOther != null) {
+                            uiHandler.post {
+                                if (refreshed.isNotEmpty()) {
+                                    speakers.clear()
+                                    speakers.addAll(refreshed.sortedBy { it.name })
+                                }
+                                selectSpeaker(activeOther)
+                            }
+                            return@execute
+                        }
+                    }
+                } else {
+                    idlePollCount = 0
                 }
 
                 val info = TrackInfo(
@@ -1025,7 +1109,7 @@ class MainActivity : Activity() {
 
         if (info.title.isBlank()) {
             songTitleView.text = "Nothing Playing"
-            artistView.text = roomName
+            artistView.text = "Waiting for music..."
             statusMessageView.visibility = View.VISIBLE
             statusMessageView.text = "Play a song on $roomName to see synchronized lyrics."
             lyricsContainer.removeAllViews()
