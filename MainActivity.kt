@@ -141,6 +141,7 @@ class MainActivity : Activity() {
     private var isCurrentlyPlaying: Boolean = false
     private var syncedPositionMs: Long = 0L
     private var syncedAtRealtimeMs: Long = 0L
+    private var currentTrackDurationMs: Long = 0L
     private var manualOffsetMs: Long = 0L
     private var controlsVisible: Boolean = false
     private var idlePollCount: Int = 0
@@ -1129,6 +1130,12 @@ class MainActivity : Activity() {
         val trackKey = "${info.artist}|${info.title}".lowercase()
         val trackChanged = trackKey != currentTrackKey
 
+        if (info.durationSec > 0) {
+            currentTrackDurationMs = info.durationSec * 1000L
+        } else if (trackChanged) {
+            currentTrackDurationMs = 0L
+        }
+
         if (trackChanged || abs(info.positionMs - estimatedPos) > 1200L) {
             syncedPositionMs = info.positionMs
             syncedAtRealtimeMs = now
@@ -1215,9 +1222,34 @@ class MainActivity : Activity() {
 
     // --- Lyrics Fetching & Word-by-Word Parsing ---
 
+    private fun JSONObject?.getCleanString(key: String): String {
+        if (this == null || isNull(key)) return ""
+        val value = optString(key, "").trim()
+        return if (value.equals("null", ignoreCase = true)) "" else value
+    }
+
+    private fun pickBestSyncedCandidate(arr: JSONArray?, durationSec: Int): JSONObject? {
+        if (arr == null || arr.length() == 0) return null
+        var best: JSONObject? = null
+        var bestDiff = Int.MAX_VALUE
+        for (i in 0 until arr.length()) {
+            val candidate = arr.optJSONObject(i) ?: continue
+            if (candidate.getCleanString("syncedLyrics").isBlank()) continue
+            if (durationSec <= 0) return candidate
+            val candDur = candidate.optDouble("duration", -1.0).toInt()
+            val diff = if (candDur > 0) abs(candDur - durationSec) else 999
+            if (diff < bestDiff) {
+                bestDiff = diff
+                best = candidate
+            }
+        }
+        return best
+    }
+
     private fun fetchLyricsFromLrclib(info: TrackInfo, expectedTrackKey: String) {
         lyricsExecutor.execute {
             try {
+                val cleanTitle = cleanTrackTitle(info.title)
                 val exactUrl = buildString {
                     append("https://lrclib.net/api/get?")
                     append("artist_name=").append(URLEncoder.encode(info.artist, "UTF-8"))
@@ -1232,24 +1264,51 @@ class MainActivity : Activity() {
 
                 var resultObj = httpGetJsonObject(exactUrl)
 
-                if (resultObj == null || (resultObj.optString("syncedLyrics").isBlank() && resultObj.optString("plainLyrics").isBlank())) {
-                    val cleanTitle = cleanTrackTitle(info.title)
-                    val query = URLEncoder.encode("${info.artist} $cleanTitle".trim(), "UTF-8")
-                    val searchArr = httpGetJsonArray("https://lrclib.net/api/search?q=$query")
-                    if (searchArr != null && searchArr.length() > 0) {
-                        for (i in 0 until searchArr.length()) {
-                            val candidate = searchArr.optJSONObject(i) ?: continue
-                            if (candidate.optString("syncedLyrics").isNotBlank()) {
-                                resultObj = candidate
-                                break
+                // If exact match is missing or has no synced lyrics, search for a synced version
+                if (resultObj.getCleanString("syncedLyrics").isBlank()) {
+                    var fallbackPlain: JSONObject? =
+                        if (resultObj.getCleanString("plainLyrics").isNotBlank()) resultObj else null
+
+                    val searchUrls = buildList {
+                        if (info.artist.isNotBlank() && cleanTitle.isNotBlank()) {
+                            add(
+                                "https://lrclib.net/api/search?track_name=" +
+                                    URLEncoder.encode(cleanTitle, "UTF-8") +
+                                    "&artist_name=" +
+                                    URLEncoder.encode(info.artist, "UTF-8")
+                            )
+                        }
+                        val query = URLEncoder.encode("${info.artist} $cleanTitle".trim(), "UTF-8")
+                        if (query.isNotBlank()) {
+                            add("https://lrclib.net/api/search?q=$query")
+                        }
+                    }
+
+                    for (url in searchUrls) {
+                        val searchArr = httpGetJsonArray(url) ?: continue
+                        val syncedCandidate = pickBestSyncedCandidate(searchArr, info.durationSec)
+                        if (syncedCandidate != null) {
+                            resultObj = syncedCandidate
+                            break
+                        }
+                        if (fallbackPlain == null && searchArr.length() > 0) {
+                            for (i in 0 until searchArr.length()) {
+                                val cand = searchArr.optJSONObject(i) ?: continue
+                                if (cand.getCleanString("plainLyrics").isNotBlank()) {
+                                    fallbackPlain = cand
+                                    break
+                                }
                             }
                         }
-                        if (resultObj == null) resultObj = searchArr.optJSONObject(0)
+                    }
+
+                    if (resultObj.getCleanString("syncedLyrics").isBlank() && fallbackPlain != null) {
+                        resultObj = fallbackPlain
                     }
                 }
 
-                val synced = resultObj?.optString("syncedLyrics")?.trim().orEmpty()
-                val plain = resultObj?.optString("plainLyrics")?.trim().orEmpty()
+                val synced = resultObj.getCleanString("syncedLyrics")
+                val plain = resultObj.getCleanString("plainLyrics")
                 val instrumental = resultObj?.optBoolean("instrumental", false) == true
 
                 uiHandler.post {
@@ -1482,7 +1541,7 @@ class MainActivity : Activity() {
      * Updates active line scrolling + individual word bounce & soft glow in real time.
      */
     private fun updateHighlightedLyrics(forceRefresh: Boolean = false) {
-        if (!isSyncedLyrics || lyricLines.isEmpty() || lineHolders.isEmpty()) return
+        if (lyricLines.isEmpty() || lineHolders.isEmpty()) return
 
         val dp = resources.displayMetrics.density
         val now = SystemClock.elapsedRealtime()
@@ -1491,6 +1550,22 @@ class MainActivity : Activity() {
         } else {
             syncedPositionMs
         }) + manualOffsetMs
+
+        // Smooth proportional auto-scroll when a track only has plain (non-timestamped) lyrics
+        if (!isSyncedLyrics) {
+            if (isCurrentlyPlaying && currentTrackDurationMs > 0L) {
+                val maxScroll = (lyricsContainer.height - lyricsScrollView.height).coerceAtLeast(0)
+                if (maxScroll > 0) {
+                    val rawProgress = currentPosMs.toFloat() / currentTrackDurationMs.toFloat()
+                    val adjusted = ((rawProgress - 0.05f) / 0.87f).coerceIn(0f, 1f)
+                    val targetY = (maxScroll * adjusted).toInt()
+                    if (abs(lyricsScrollView.scrollY - targetY) > 2) {
+                        lyricsScrollView.scrollTo(0, targetY)
+                    }
+                }
+            }
+            return
+        }
 
         var newLineIndex = -1
         for (i in lyricLines.indices) {
